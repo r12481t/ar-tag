@@ -1,0 +1,261 @@
+name: Build APK
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Write the app
+        run: |
+          mkdir -p app/src/main/java/test/artag app/src/main/assets
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          echo 'android.useAndroidX=true' > gradle.properties
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'test.artag'
+              compileSdk 35
+              defaultConfig { applicationId 'test.artag'; minSdk 28; targetSdk 34; versionCode 1; versionName '1' }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          dependencies {
+              implementation 'androidx.activity:activity:1.9.3'
+              implementation 'androidx.camera:camera-camera2:1.4.1'
+              implementation 'androidx.camera:camera-lifecycle:1.4.1'
+              implementation 'androidx.camera:camera-view:1.4.1'
+              implementation 'com.google.guava:guava:33.3.1-android'
+              implementation 'com.google.mediapipe:tasks-vision:0.10.35'
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.CAMERA"/>
+            <application android:label="AR Tag Test">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:screenOrientation="portrait"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/test/artag/Aim.java <<'EOF'
+          package test.artag;
+          class Aim {
+              // True if the screen centre (0.5, 0.5) is inside the box around the points {x, y}.
+              static boolean onPerson(java.util.List<float[]> points) {
+                  if (points.isEmpty()) return false;
+                  float left = 9, top = 9, right = -9, bottom = -9;
+                  for (float[] p : points) {
+                      left = Math.min(left, p[0]); right = Math.max(right, p[0]);
+                      top = Math.min(top, p[1]); bottom = Math.max(bottom, p[1]);
+                  }
+                  return left <= .5f && right >= .5f && top <= .5f && bottom >= .5f;
+              }
+          }
+          EOF
+          cat > app/src/main/java/test/artag/MainActivity.java <<'EOF'
+          package test.artag;
+
+          import android.Manifest;
+          import android.app.AlertDialog;
+          import android.content.*;
+          import android.graphics.*;
+          import android.os.*;
+          import android.util.Log;
+          import android.view.*;
+          import android.widget.FrameLayout;
+          import androidx.activity.ComponentActivity;
+          import androidx.camera.core.*;
+          import androidx.camera.lifecycle.ProcessCameraProvider;
+          import androidx.camera.view.PreviewView;
+          import com.google.mediapipe.framework.image.BitmapImageBuilder;
+          import com.google.mediapipe.tasks.components.containers.NormalizedLandmark;
+          import com.google.mediapipe.tasks.core.BaseOptions;
+          import com.google.mediapipe.tasks.vision.core.RunningMode;
+          import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker;
+          import java.io.*;
+          import java.nio.file.Files;
+          import java.util.*;
+          import java.util.concurrent.Executors;
+
+          public class MainActivity extends ComponentActivity {
+              private static final int[][] BONES = {{11,12},{11,13},{13,15},{12,14},{14,16},
+                      {11,23},{12,24},{23,24},{23,25},{25,27},{24,26},{26,28}};
+              private PreviewView preview;
+              private Overlay overlay;
+              private PoseLandmarker detector;
+
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  File log = new File(getFilesDir(), "crash.txt");
+                  Thread.UncaughtExceptionHandler old = Thread.getDefaultUncaughtExceptionHandler();
+                  Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
+                      try (PrintWriter out = new PrintWriter(log)) { error.printStackTrace(out); }
+                      catch (IOException ignored) { }
+                      old.uncaughtException(thread, error);
+                  });
+                  FrameLayout root = new FrameLayout(this);
+                  preview = new PreviewView(this);
+                  preview.setScaleType(PreviewView.ScaleType.FIT_CENTER);
+                  overlay = new Overlay(this);
+                  root.addView(preview);
+                  root.addView(overlay);
+                  setContentView(root);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  showLastCrash(log);
+                  if (checkSelfPermission(Manifest.permission.CAMERA) == 0) start();
+                  else requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
+              }
+
+              private void showLastCrash(File log) {
+                  if (!log.exists()) return;
+                  try {
+                      String text = new String(Files.readAllBytes(log.toPath()));
+                      log.delete();
+                      new AlertDialog.Builder(this).setTitle("Last crash").setMessage(text)
+                              .setPositiveButton("Copy", (d, w) -> getSystemService(ClipboardManager.class)
+                                      .setPrimaryClip(ClipData.newPlainText("crash", text))).show();
+                  } catch (IOException e) { Log.e("artag", "read log", e); }
+              }
+
+              @Override public void onRequestPermissionsResult(int code, String[] names, int[] results) {
+                  super.onRequestPermissionsResult(code, names, results);
+                  if (results.length > 0 && results[0] == 0) start();
+                  else overlay.message("Camera permission is needed");
+              }
+
+              private void start() {
+                  try {
+                      detector = PoseLandmarker.createFromOptions(this,
+                              PoseLandmarker.PoseLandmarkerOptions.builder()
+                                      .setBaseOptions(BaseOptions.builder().setModelAssetPath("pose.task").build())
+                                      .setRunningMode(RunningMode.LIVE_STREAM)
+                                      .setNumPoses(3)
+                                      .setResultListener((result, image) -> {
+                                          List<List<NormalizedLandmark>> people = result.landmarks();
+                                          int w = image.getWidth(), h = image.getHeight();
+                                          overlay.post(() -> overlay.show(people, w, h));
+                                      })
+                                      .setErrorListener(e -> overlay.post(() -> overlay.message(e.toString())))
+                                      .build());
+                  } catch (RuntimeException e) { overlay.message(e.toString()); return; }
+                  var future = ProcessCameraProvider.getInstance(this);
+                  future.addListener(() -> {
+                      try {
+                          Preview view = new Preview.Builder().build();
+                          view.setSurfaceProvider(preview.getSurfaceProvider());
+                          ImageAnalysis frames = new ImageAnalysis.Builder()
+                                  .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888).build();
+                          frames.setAnalyzer(Executors.newSingleThreadExecutor(), this::detect);
+                          future.get().bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, view, frames);
+                      } catch (Exception e) { overlay.message(e.toString()); }
+                  }, getMainExecutor());
+              }
+
+              private void detect(ImageProxy frame) {
+                  Matrix turn = new Matrix();
+                  turn.postRotate(frame.getImageInfo().getRotationDegrees());
+                  Bitmap raw = frame.toBitmap();
+                  frame.close();
+                  Bitmap upright = Bitmap.createBitmap(raw, 0, 0, raw.getWidth(), raw.getHeight(), turn, true);
+                  detector.detectAsync(new BitmapImageBuilder(upright).build(), SystemClock.uptimeMillis());
+              }
+
+              static class Overlay extends View {
+                  private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private List<List<NormalizedLandmark>> people = new ArrayList<>();
+                  private int imageW = 3, imageH = 4, count;
+                  private long last, since, gap;
+                  private String stats = "Starting...", shot = "";
+
+                  Overlay(Context context) { super(context); }
+
+                  void message(String text) { stats = text; invalidate(); }
+
+                  void show(List<List<NormalizedLandmark>> found, int w, int h) {
+                      people = found; imageW = w; imageH = h;
+                      long now = SystemClock.uptimeMillis();
+                      if (since == 0) since = now;
+                      if (last != 0) gap = Math.max(gap, now - last);
+                      last = now;
+                      count++;
+                      if (now - since >= 1000) {
+                          stats = found.size() + " people  |  " + count * 1000 / (now - since)
+                                  + " detections/s  |  longest gap " + gap + " ms";
+                          count = 0; gap = 0; since = now;
+                      }
+                      invalidate();
+                  }
+
+                  private static boolean visible(NormalizedLandmark p) { return p.visibility().orElse(0f) > .5f; }
+
+                  @Override public boolean onTouchEvent(MotionEvent event) {
+                      if (event.getAction() != MotionEvent.ACTION_DOWN) return true;
+                      shot = "MISS";
+                      for (List<NormalizedLandmark> person : people) {
+                          List<float[]> points = new ArrayList<>();
+                          for (NormalizedLandmark p : person) if (visible(p)) points.add(new float[]{p.x(), p.y()});
+                          if (Aim.onPerson(points)) shot = "HIT";
+                      }
+                      invalidate();
+                      removeCallbacks(clear);
+                      postDelayed(clear, 600);
+                      return true;
+                  }
+
+                  private final Runnable clear = () -> { shot = ""; invalidate(); };
+
+                  @Override protected void onDraw(Canvas canvas) {
+                      float scale = Math.min(getWidth() / (float) imageW, getHeight() / (float) imageH);
+                      float w = imageW * scale, h = imageH * scale;
+                      float left = (getWidth() - w) / 2, top = (getHeight() - h) / 2;
+                      for (List<NormalizedLandmark> person : people) {
+                          for (int[] bone : BONES) {
+                              NormalizedLandmark a = person.get(bone[0]), b = person.get(bone[1]);
+                              if (!visible(a) || !visible(b)) continue;
+                              float ax = left + a.x() * w, ay = top + a.y() * h;
+                              float bx = left + b.x() * w, by = top + b.y() * h;
+                              paint.setColor(Color.BLACK); paint.setStrokeWidth(12);
+                              canvas.drawLine(ax, ay, bx, by, paint);
+                              paint.setColor(Color.WHITE); paint.setStrokeWidth(6);
+                              canvas.drawLine(ax, ay, bx, by, paint);
+                              canvas.drawCircle(ax, ay, 8, paint);
+                              canvas.drawCircle(bx, by, 8, paint);
+                          }
+                      }
+                      float cx = getWidth() / 2f, cy = getHeight() / 2f;
+                      paint.setColor(Color.WHITE); paint.setStrokeWidth(4);
+                      canvas.drawLine(cx - 30, cy, cx + 30, cy, paint);
+                      canvas.drawLine(cx, cy - 30, cx, cy + 30, paint);
+                      paint.setShadowLayer(4, 0, 0, Color.BLACK);
+                      paint.setTextSize(36);
+                      canvas.drawText(stats, 24, 100, paint);
+                      paint.setTextSize(96);
+                      canvas.drawText(shot, cx + 40, cy - 40, paint);
+                      paint.clearShadowLayer();
+                  }
+              }
+          }
+          EOF
+          curl -fsSL -o app/src/main/assets/pose.task https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task
+      - name: Build
+        run: gradle :app:assembleDebug
+      - name: Publish the APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk ar-tag-test.apk
+          gh release create "build-${{ github.run_number }}" ar-tag-test.apk --repo "${{ github.repository }}" --title "Test build ${{ github.run_number }}" --notes "Debug build"
