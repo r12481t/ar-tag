@@ -84,7 +84,8 @@ jobs:
           import com.google.mediapipe.framework.image.BitmapImageBuilder;
           import com.google.mediapipe.tasks.components.containers.NormalizedLandmark;
           import com.google.mediapipe.tasks.core.BaseOptions;
-          import com.google.mediapipe.tasks.vision.core.RunningMode;
+          import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetector;
+          import com.google.mediapipe.tasks.components.containers.Detection;
           import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker;
           import java.io.*;
           import java.nio.file.Files;
@@ -96,7 +97,8 @@ jobs:
                       {11,23},{12,24},{23,24},{23,25},{25,27},{24,26},{26,28}};
               private PreviewView preview;
               private Overlay overlay;
-              private PoseLandmarker detector;
+              private PoseLandmarker pose;
+              private ObjectDetector finder;
 
               @Override protected void onCreate(Bundle state) {
                   super.onCreate(state);
@@ -139,18 +141,16 @@ jobs:
 
               private void start() {
                   try {
-                      detector = PoseLandmarker.createFromOptions(this,
+                      // Step 1 finds people; step 2 looks for joints only inside each person's box.
+                      finder = ObjectDetector.createFromOptions(this,
+                              ObjectDetector.ObjectDetectorOptions.builder()
+                                      .setBaseOptions(BaseOptions.builder().setModelAssetPath("person.tflite").build())
+                                      .setCategoryAllowlist(Collections.singletonList("person"))
+                                      .setScoreThreshold(.4f).setMaxResults(3).build());
+                      pose = PoseLandmarker.createFromOptions(this,
                               PoseLandmarker.PoseLandmarkerOptions.builder()
                                       .setBaseOptions(BaseOptions.builder().setModelAssetPath("pose.task").build())
-                                      .setRunningMode(RunningMode.LIVE_STREAM)
-                                      .setNumPoses(3)
-                                      .setResultListener((result, image) -> {
-                                          List<List<NormalizedLandmark>> people = result.landmarks();
-                                          int w = image.getWidth(), h = image.getHeight();
-                                          overlay.post(() -> overlay.show(people, w, h));
-                                      })
-                                      .setErrorListener(e -> overlay.post(() -> overlay.message(e.toString())))
-                                      .build());
+                                      .setNumPoses(1).build());
                   } catch (RuntimeException e) { overlay.message(e.toString()); return; }
                   var future = ProcessCameraProvider.getInstance(this);
                   future.addListener(() -> {
@@ -171,12 +171,31 @@ jobs:
                   Bitmap raw = frame.toBitmap();
                   frame.close();
                   Bitmap upright = Bitmap.createBitmap(raw, 0, 0, raw.getWidth(), raw.getHeight(), turn, true);
-                  detector.detectAsync(new BitmapImageBuilder(upright).build(), SystemClock.uptimeMillis());
+                  int width = upright.getWidth(), height = upright.getHeight();
+                  List<float[][]> found = new ArrayList<>();
+                  for (Detection person : finder.detect(new BitmapImageBuilder(upright).build()).detections()) {
+                      RectF box = person.boundingBox();
+                      int x = (int) box.left, y = (int) box.top, w = (int) box.width(), h = (int) box.height();
+                      int x0 = Math.max(0, x - w / 8), y0 = Math.max(0, y - h / 8);
+                      int cw = Math.min(width, x + w + w / 8) - x0, ch = Math.min(height, y + h + h / 8) - y0;
+                      if (cw < 2 || ch < 2) continue;
+                      Bitmap crop = Bitmap.createBitmap(upright, x0, y0, cw, ch);
+                      List<List<NormalizedLandmark>> poses = pose.detect(new BitmapImageBuilder(crop).build()).landmarks();
+                      if (poses.isEmpty()) continue;
+                      float[][] joints = new float[33][];
+                      for (int i = 0; i < 33; i++) {
+                          NormalizedLandmark p = poses.get(0).get(i);
+                          joints[i] = new float[]{(x0 + p.x() * cw) / width, (y0 + p.y() * ch) / height,
+                                  p.visibility().orElse(0f)};
+                      }
+                      found.add(joints);
+                  }
+                  overlay.post(() -> overlay.show(found, width, height));
               }
 
               static class Overlay extends View {
                   private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-                  private List<List<NormalizedLandmark>> people = new ArrayList<>();
+                  private List<float[][]> people = new ArrayList<>();
                   private int imageW = 3, imageH = 4, count;
                   private long last, since, gap;
                   private String stats = "Starting...", shot = "";
@@ -185,7 +204,7 @@ jobs:
 
                   void message(String text) { stats = text; invalidate(); }
 
-                  void show(List<List<NormalizedLandmark>> found, int w, int h) {
+                  void show(List<float[][]> found, int w, int h) {
                       people = found; imageW = w; imageH = h;
                       long now = SystemClock.uptimeMillis();
                       if (since == 0) since = now;
@@ -200,14 +219,14 @@ jobs:
                       invalidate();
                   }
 
-                  private static boolean visible(NormalizedLandmark p) { return p.visibility().orElse(0f) > .5f; }
+                  private static boolean visible(float[] p) { return p[2] > .5f; }
 
                   @Override public boolean onTouchEvent(MotionEvent event) {
                       if (event.getAction() != MotionEvent.ACTION_DOWN) return true;
                       shot = "MISS";
-                      for (List<NormalizedLandmark> person : people) {
+                      for (float[][] person : people) {
                           List<float[]> points = new ArrayList<>();
-                          for (NormalizedLandmark p : person) if (visible(p)) points.add(new float[]{p.x(), p.y()});
+                          for (float[] p : person) if (visible(p)) points.add(p);
                           if (Aim.onPerson(points)) shot = "HIT";
                       }
                       invalidate();
@@ -222,12 +241,12 @@ jobs:
                       float scale = Math.min(getWidth() / (float) imageW, getHeight() / (float) imageH);
                       float w = imageW * scale, h = imageH * scale;
                       float left = (getWidth() - w) / 2, top = (getHeight() - h) / 2;
-                      for (List<NormalizedLandmark> person : people) {
+                      for (float[][] person : people) {
                           for (int[] bone : BONES) {
-                              NormalizedLandmark a = person.get(bone[0]), b = person.get(bone[1]);
+                              float[] a = person[bone[0]], b = person[bone[1]];
                               if (!visible(a) || !visible(b)) continue;
-                              float ax = left + a.x() * w, ay = top + a.y() * h;
-                              float bx = left + b.x() * w, by = top + b.y() * h;
+                              float ax = left + a[0] * w, ay = top + a[1] * h;
+                              float bx = left + b[0] * w, by = top + b[1] * h;
                               paint.setColor(Color.BLACK); paint.setStrokeWidth(12);
                               canvas.drawLine(ax, ay, bx, by, paint);
                               paint.setColor(Color.WHITE); paint.setStrokeWidth(6);
@@ -241,7 +260,7 @@ jobs:
                       canvas.drawLine(cx - 30, cy, cx + 30, cy, paint);
                       canvas.drawLine(cx, cy - 30, cx, cy + 30, paint);
                       paint.setShadowLayer(4, 0, 0, Color.BLACK);
-                      paint.setTextSize(36);
+                      paint.setTextSize(30);
                       canvas.drawText(stats, 24, 100, paint);
                       paint.setTextSize(96);
                       canvas.drawText(shot, cx + 40, cy - 40, paint);
@@ -251,6 +270,7 @@ jobs:
           }
           EOF
           curl -fsSL -o app/src/main/assets/pose.task https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task
+          curl -fsSL -o app/src/main/assets/person.tflite https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/latest/efficientdet_lite0.tflite
       - name: Build
         run: gradle :app:assembleDebug
       - name: Publish the APK
